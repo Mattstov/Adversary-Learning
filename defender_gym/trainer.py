@@ -14,14 +14,18 @@ Every UPDATE_EVERY episodes, each agent gets one PPO update from its own steps.
 Usage (from inside defender_gym/, with the venv active):
     python trainer.py ../NASimEmu-master/scenarios [episodes] [small|medium] [separate|selfplay]
 
-Defaults: 1000 episodes, small, separate. Saves:
-    checkpoints/defender.pt, checkpoints/attacker.pt   final policies
-    checkpoints/*_ep<N>.pt                             a copy every SAVE_EVERY episodes
-    training_log.csv                                   one row per episode
-    training_curves.png                                rewards and breaches over training
+Defaults: 1000 episodes, small, separate. Every run gets its own folder,
+runs/<MM>_<DD>_<size>_<episodes>ep[_selfplay][_2, _3, ...], holding:
+    defender.pt, attacker.pt               final policies
+    defender_ep<N>.pt, attacker_ep<N>.pt   a copy every SAVE_EVERY episodes
+    training_log.csv                       one row per episode
+    training_curves.png                    rewards and breaches over training
+    config.txt                             the settings this run used
+The curves are also saved to charts/training_curves_<MM>_<DD>.png.
 
-To see what each agent learned, test the checkpoints with run_defender.py and
-run_attacker.py (they add a "trained" bar when the checkpoints exist).
+To see what each agent learned, test them with run_defender.py and
+run_attacker.py. They use the newest run folder by default (or one you name)
+and add a "trained" bar for it.
 """
 import csv
 import os
@@ -33,13 +37,13 @@ import matplotlib.pyplot as plt
 import numpy as np
 import torch
 
-from env import AttackerEnv, DefenderEnv
+from env import AttackerEnv, DefenderEnv, chart_path, new_run_dir, scenario_path
 from policies import GreedyAttacker, NoDefense, RandomAttacker, RandomDefender, SweepDefender
 from policies.learned import LearnedPolicy
 
 SCENARIOS = {
-    "small": "sm_entry_dmz_two_subnets",
-    "medium": "md_entry_dmz_two_subnets",
+    "small": "train-gen",   # generated each reset, ~8 hosts (see env.py)
+    "medium": "test-gen",   # held out: generated, ~16 hosts, deeper subnet tree
 }
 # Fixed scripted opponents for "separate" mode. Swap in RandomAttacker,
 # RandomDefender or SweepDefender (all imported above) to train against another.
@@ -188,9 +192,10 @@ if __name__ == "__main__":
 
     np.random.seed(SEED)
     torch.manual_seed(SEED)
-    os.makedirs("checkpoints", exist_ok=True)
+    run_dir = new_run_dir(f"{size}_{episodes}ep" + ("_selfplay" if mode == "selfplay" else ""))
+    print(f"Saving this run to {run_dir}/")
 
-    path = f"{folder}/{SCENARIOS[size]}.v2.yaml"
+    path = scenario_path(folder, SCENARIOS[size])
     if mode == "separate":
         def_env = DefenderEnv(path, attacker=DEFENDER_OPPONENT())  # resets the attacker each game
         att_env = AttackerEnv(path, defender=ATTACKER_OPPONENT())  # resets the defender each game
@@ -233,19 +238,30 @@ if __name__ == "__main__":
                   f"{recent[:, 3].mean():>16.2f} {recent[:, 4].mean():>9.2f}")
 
         if ep % SAVE_EVERY == 0:
-            defender.policy.save(f"checkpoints/defender_ep{ep}.pt")
-            attacker.policy.save(f"checkpoints/attacker_ep{ep}.pt")
+            defender.policy.save(f"{run_dir}/defender_ep{ep}.pt")
+            attacker.policy.save(f"{run_dir}/attacker_ep{ep}.pt")
 
-    defender.policy.save("checkpoints/defender.pt")
-    attacker.policy.save("checkpoints/attacker.pt")
-    print("Saved checkpoints/defender.pt and checkpoints/attacker.pt")
+    defender.policy.save(f"{run_dir}/defender.pt")
+    attacker.policy.save(f"{run_dir}/attacker.pt")
+    print(f"Saved {run_dir}/defender.pt and {run_dir}/attacker.pt")
 
-    with open("training_log.csv", "w", newline="") as f:
+    # What this run used, so runs (e.g. reward A vs B later) can't be mixed up.
+    import datetime
+    game_env = def_env if mode == "separate" else env
+    with open(f"{run_dir}/config.txt", "w") as f:
+        f.write(f"date: {datetime.datetime.now():%Y-%m-%d %H:%M}\n"
+                f"scenario: {size} ({SCENARIOS[size]})\n"
+                f"episodes: {episodes}\nmode: {mode}\nopponents: {opponents}\n"
+                f"seed: {SEED}\ndefender costs: {game_env.defender_costs}\n"
+                f"lr {LR}, gamma {GAMMA}, lam {LAM}, clip {CLIP}, epochs {EPOCHS}, "
+                f"minibatch {MINIBATCH}, entropy {ENTROPY_COEF}, update every {UPDATE_EVERY} eps\n")
+
+    with open(f"{run_dir}/training_log.csv", "w", newline="") as f:
         writer = csv.writer(f)
         writer.writerow(["episode", "defender_reward", "defender_game_breached",
                          "attacker_reward", "attacker_game_breached"])
         writer.writerows(log)
-    print("Saved training_log.csv")
+    print(f"Saved {run_dir}/training_log.csv and config.txt")
 
     # Chart: one panel per agent, 20-episode moving average. Reward on the left
     # axis, breaches (dashed) on the right. A defender that is learning: reward
@@ -269,5 +285,7 @@ if __name__ == "__main__":
         ax_b.legend(loc="upper right")
     fig.suptitle(f"Training on {size}, {episodes} episodes, {mode}")
     fig.tight_layout()
-    fig.savefig("training_curves.png", dpi=150)
-    print("Saved chart to training_curves.png")
+    fig.savefig(f"{run_dir}/training_curves.png", dpi=150)
+    out = chart_path("training_curves")
+    fig.savefig(out, dpi=150)
+    print(f"Saved chart to {run_dir}/training_curves.png and {out}")

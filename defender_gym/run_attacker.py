@@ -2,10 +2,10 @@
 
 Plays each attacker policy for N episodes against a fixed defender, on the
 small and the medium scenario, prints the average results, and saves a
-chart to attacker_vs_<defender>.png.
+chart to charts/attacker_vs_<defender>_<MM>_<DD>.png.
 
 Usage (from inside defender_gym/, with the venv active):
-    python run_attacker.py ../NASimEmu-master/scenarios [episodes] [none|sweep|random]
+    python run_attacker.py ../NASimEmu-master/scenarios [episodes] [none|sweep|random] [runs/<run folder>]
 
 The last argument picks the fixed defender (default none). Run it once with
 none (the attacker's raw strength) and once with sweep (against a defense).
@@ -28,7 +28,7 @@ matplotlib.use("Agg")  # save to a file, no window needed
 import matplotlib.pyplot as plt
 import numpy as np
 
-from env import AttackerEnv
+from env import latest_run, AttackerEnv, chart_path, scenario_path
 from policies import GreedyAttacker, NoDefense, RandomAttacker, RandomDefender, SweepDefender
 
 # The learned policy needs torch. If torch isn't installed, skip it
@@ -38,11 +38,12 @@ try:
 except ImportError:
     LearnedPolicy = None
 
-# Use the two_subnets scenarios: the one_subnet ones have no sensitive hosts,
-# so exposure (and the attacker's reward) would always be 0.
+# Generated topologies (presets defined in env.py): small = training distribution,
+# medium = held-out test distribution. To go back to the fixed files, put
+# "sm_entry_dmz_two_subnets" / "md_entry_dmz_two_subnets" here.
 SCENARIOS = {
-    "small": "sm_entry_dmz_two_subnets",
-    "medium": "md_entry_dmz_two_subnets",
+    "small": "train-gen",   # generated each reset, ~8 hosts (see env.py)
+    "medium": "test-gen",   # held out: generated, ~16 hosts, deeper subnet tree
 }
 
 
@@ -91,14 +92,18 @@ def make_attackers(env):
         # Untrained network, sized from the env's observation/action shapes.
         attackers["untrained"] = LearnedPolicy.for_env(env)
         # Trained network from trainer.py, if it has been run.
-        if os.path.exists("checkpoints/attacker.pt"):
-            attackers["trained"] = LearnedPolicy.from_file("checkpoints/attacker.pt")
+        if RUN_DIR is not None:
+            attackers["trained"] = LearnedPolicy.from_file(f"{RUN_DIR}/attacker.pt")
     return attackers
 
 
 if __name__ == "__main__":
     folder = sys.argv[1] if len(sys.argv) > 1 else "scenarios"
     episodes = int(sys.argv[2]) if len(sys.argv) > 2 else 100
+    # Optional 4th argument: which training run to test as "trained"
+    # (a folder in runs/). Default: the newest run.
+    RUN_DIR = sys.argv[4] if len(sys.argv) > 4 else latest_run()
+    print("trained attacker:", f"{RUN_DIR}/attacker.pt" if RUN_DIR else "none (no runs/ yet)")
     defender_name = sys.argv[3] if len(sys.argv) > 3 else "none"
     DEFENDERS = {"none": NoDefense, "sweep": SweepDefender, "random": RandomDefender}
 
@@ -110,7 +115,7 @@ if __name__ == "__main__":
     for size, name in SCENARIOS.items():
         # none = the defender never acts, so we measure the attacker's
         # strength on its own. sweep / random = a fixed scripted defender.
-        env = AttackerEnv(f"{folder}/{name}.v2.yaml", defender=DEFENDERS[defender_name]())
+        env = AttackerEnv(scenario_path(folder, name), defender=DEFENDERS[defender_name]())
 
         print(f"=== {size} ({name}) vs {defender_name} defender, "
               f"{episodes} episodes x {env.game.max_steps} steps")
@@ -162,7 +167,7 @@ if __name__ == "__main__":
 
     fig.suptitle(f"Attacker policies vs {defender_name} defender, {episodes} episodes each")
     fig.tight_layout()
-    out = f"attacker_vs_{defender_name}.png"
+    out = chart_path(f"attacker_vs_{defender_name}")
     fig.savefig(out, dpi=150)
     print(f"Saved chart to {out}")
 
@@ -184,6 +189,6 @@ if __name__ == "__main__":
     ax2.set_ylabel("hosts")
     fig.suptitle(f"Attacker policies vs {defender_name} defender, small network ({episodes} episodes)")
     fig.tight_layout()
-    out = f"attacker_vs_{defender_name}_small.png"
+    out = chart_path(f"attacker_vs_{defender_name}_small")
     fig.savefig(out, dpi=150)
     print(f"Saved chart to {out}")

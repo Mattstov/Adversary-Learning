@@ -6,6 +6,7 @@ from nasimemu.env import NASimEmuEnv
 from nasimemu.nasim.envs.action import NoOp
 from nasimemu.nasim.envs.host_vector import HostVector
 from nasimemu.nasim.envs.utils import AccessLevel
+from nasimemu.nasim.scenarios.benchmark import AVAIL_GEN_BENCHMARKS
 
 from policies import RandomAttacker, SweepDefender
 
@@ -13,6 +14,61 @@ NOOP, MONITOR, RESTORE = 0, 1, 2
 N_FEATURES = 4
 DEFENDER_COSTS = {NOOP: 0.0, MONITOR: 0.01, RESTORE: 0.1}
 ATTACKER_COST = 0.01
+
+# Generated topologies (NASim's ScenarioGenerator, run by NASimEmu on every reset).
+# Each network = internet -> DMZ -> sensitive subnet, plus a binary tree of user
+# subnets whose count/sizes are random each reset; one random user subnet holds
+# the goal hosts. train-gen and test-gen are identical except for host count, so
+# OS/services/exploits (the attacker's action list and observation width) match.
+# base_host_value 0: only goal hosts have value > 0, which is what exposure and
+# "breached" count as sensitive (with the default of 1, every host would count).
+_GEN_BASE = {**AVAIL_GEN_BENCHMARKS["medium-gen-rgoal"],  # 2 OS, 5 services, random goal
+             "base_host_value": 0.0, "host_discovery_value": 0.0,
+             "address_space_bounds": (12, 6)}             # same for both: same vector width
+AVAIL_GEN_BENCHMARKS["train-gen"] = {**_GEN_BASE, "name": "train-gen", "num_hosts": 8}
+AVAIL_GEN_BENCHMARKS["test-gen"] = {**_GEN_BASE, "name": "test-gen", "num_hosts": 16}
+
+
+def chart_path(name, folder="charts"):
+    """Where to save a chart: charts/<name>_<MM>_<DD>.png, e.g.
+    charts/attacker_vs_none_11_10.png. A second run on the same day gets
+    _2, then _3, ... so no chart is ever overwritten."""
+    import datetime, os
+    os.makedirs(folder, exist_ok=True)
+    stem = f"{folder}/{name}_{datetime.date.today():%m_%d}"
+    path, n = f"{stem}.png", 2
+    while os.path.exists(path):
+        path, n = f"{stem}_{n}.png", n + 1
+    return path
+
+
+def new_run_dir(name, folder="runs"):
+    """Make a fresh folder for one training run: runs/<MM>_<DD>_<name>, e.g.
+    runs/11_10_small_1000ep. A second run with the same name on the same day
+    gets _2, then _3, ... so no trained agent is ever overwritten."""
+    import datetime, os
+    stem = f"{folder}/{datetime.date.today():%m_%d}_{name}"
+    path, n = stem, 2
+    while os.path.exists(path):
+        path, n = f"{stem}_{n}", n + 1
+    os.makedirs(path)
+    return path
+
+
+def latest_run(folder="runs"):
+    """The most recently trained run folder (by when its agents were saved),
+    or None if there is none yet."""
+    import glob, os
+    runs = [d for d in glob.glob(f"{folder}/*") if os.path.exists(f"{d}/defender.pt")]
+    return max(runs, key=lambda d: os.path.getmtime(f"{d}/defender.pt")) if runs else None
+
+
+def scenario_path(folder, name):
+    """A generator preset name (e.g. train-gen) is passed to NASimEmu as is;
+    anything else is a scenario file in `folder`."""
+    if name in AVAIL_GEN_BENCHMARKS:
+        return name
+    return f"{folder}/{name}.v2.yaml"
 
 
 class DefenderEnv(gym.Env):
