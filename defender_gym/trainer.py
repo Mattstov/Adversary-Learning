@@ -6,13 +6,21 @@ Both agents are LearnedPolicy networks (policies/learned.py). Two modes:
                defender vs DEFENDER_OPPONENT (greedy) in DefenderEnv,
                attacker vs ATTACKER_OPPONENT (no defense) in AttackerEnv.
                Each episode, each agent plays one game of its own.
-    selfplay   the two learned agents play each other in DefenderEnv
-               (defender acts, then attacker). Both keep learning.
+    selfplay   the two learned agents play each other in DefenderEnv on the
+               shared game clock. Both keep learning.
+
+The game runs in simulated real time (see env.py): actions take time, and an
+agent decides again only when its last action has finished. PPO discounts by
+GAMMA ** (time elapsed), so slow actions are not unfairly cheap.
 
 Every UPDATE_EVERY episodes, each agent gets one PPO update from its own steps.
 
 Usage (from inside defender_gym/, with the venv active):
-    python trainer.py ../NASimEmu-master/scenarios [episodes] [small|medium] [separate|selfplay]
+    python trainer.py ../NASimEmu-master/scenarios [episodes] [small|medium|mixed|large] [separate|selfplay|defender]
+
+small = 8 hosts, medium = 16, mixed = a random one of 4/6/8/12 hosts per game,
+large = a random one of 12/16/24 (for size invariance; test with run_sizes.py).
+defender = train only the defender (vs DEFENDER_OPPONENT), no attacker: half the time.
 
 Defaults: 1000 episodes, small, separate. Every run gets its own folder,
 runs/<MM>_<DD>_<size>_<episodes>ep[_selfplay][_2, _3, ...], holding:
@@ -44,13 +52,19 @@ from policies.learned import LearnedPolicy
 SCENARIOS = {
     "small": "train-gen",   # generated each reset, ~8 hosts (see env.py)
     "medium": "test-gen",   # held out: generated, ~16 hosts, deeper subnet tree
+    # Every game is a random one of these sizes (4, 6, 8 or 12 hosts). 16, 24 and
+    # 32 are never trained on, so run_sizes.py can test generalising to larger networks.
+    "mixed": "gen-4:gen-6:gen-8:gen-12",
+    # Larger base: 12, 16 or 24 hosts per game. Smaller sizes (4-8) and 32 are
+    # never trained on: does a larger base generalise down, and up?
+    "large": "gen-12:gen-16:gen-24",
 }
 # Fixed scripted opponents for "separate" mode. Swap in RandomAttacker,
 # RandomDefender or SweepDefender (all imported above) to train against another.
 DEFENDER_OPPONENT = GreedyAttacker   # the attacker the defender trains against
 ATTACKER_OPPONENT = NoDefense        # the defender the attacker trains against
 
-UPDATE_EVERY = 10   # episodes between PPO updates (10 x 100 = 1000 steps per update)
+UPDATE_EVERY = 10   # episodes between PPO updates (about 10 x 30-100 decisions per update)
 SAVE_EVERY = 100    # episodes between checkpoint copies
 SEED = 0
 
@@ -77,7 +91,7 @@ class Agent:
 
     def clear(self):
         self.obs, self.mask, self.actions = [], [], []
-        self.logp, self.values, self.rewards, self.dones = [], [], [], []
+        self.logp, self.values, self.rewards, self.dones, self.dts = [], [], [], [], []
 
     @torch.no_grad()
     def act(self, obs, mask):
@@ -85,20 +99,23 @@ class Agent:
         obs_t = torch.as_tensor(obs, dtype=torch.float32)[None]
         mask_t = torch.as_tensor(mask, dtype=torch.bool)[None]
         dist, value = self.policy.distribution(obs_t, mask_t)
-        idx = dist.sample()
-        # The network picks one (host row, action kind) pair out of a flat list.
-        action = np.array(divmod(int(idx), self.policy.net.n_kinds))
+        sampled = dist.sample()        # (1, 2): host row, action kind
+        action = sampled[0].numpy()
 
         self.obs.append(np.array(obs, dtype=np.float32))
         self.mask.append(np.array(mask, dtype=bool))
         self.actions.append(action)
-        self.logp.append(float(dist.log_prob(idx)))
+        self.logp.append(float(dist.log_prob(sampled)))
         self.values.append(float(value))
         return action
 
-    def record(self, reward, done):
+    def record(self, reward, done, dt=1.0):
+        """`dt` is the game time this action took to resolve (info["dt"]).
+        Actions take different amounts of time, so the discount is per unit of
+        time: GAMMA ** dt."""
         self.rewards.append(reward)
         self.dones.append(done)
+        self.dts.append(dt)
 
     def advantages(self):
         """GAE: how much better each action did than the critic expected.
@@ -111,8 +128,9 @@ class Agent:
                 next_value, last = 0.0, 0.0  # episode ended: nothing comes after
             else:
                 next_value = self.values[t + 1]
-            delta = self.rewards[t] + GAMMA * next_value - self.values[t]
-            last = delta + GAMMA * LAM * last
+            gamma = GAMMA ** self.dts[t]
+            delta = self.rewards[t] + gamma * next_value - self.values[t]
+            last = delta + gamma * LAM * last
             adv[t] = last
         return adv, adv + np.array(self.values, dtype=np.float32)
 
@@ -145,10 +163,12 @@ class Agent:
 
 
 def moving_average(x, n=20):
+    """(episode numbers, n-episode average). The first average needs n episodes,
+    so the curve starts at episode n, not 0."""
     x = np.asarray(x, dtype=float)
     if len(x) < n:
-        return x
-    return np.convolve(x, np.ones(n) / n, mode="valid")
+        return np.arange(1, len(x) + 1), x
+    return np.arange(n, len(x) + 1), np.convolve(x, np.ones(n) / n, mode="valid")
 
 
 def play_alone(env, agent):
@@ -158,29 +178,42 @@ def play_alone(env, agent):
     while not done:
         action = agent.act(obs, env.host_mask())
         obs, r, done, info = env.step(action)
-        agent.record(r, done)
+        agent.record(r, done, info["dt"])
         total += r
     return total, info["breached"]
 
 
 def play_each_other(env, defender, attacker):
-    """One game between the two learned agents. Returns (defender reward,
+    """One game between the two learned agents on the shared clock. Each agent
+    decides only when its previous action has finished, so their decisions
+    interleave unevenly (a slow Restore leaves the attacker acting several
+    times). An agent's reward for a decision is everything earned from the
+    moment it acted until it is free again. Returns (defender reward,
     attacker reward, sensitive hosts breached)."""
     env.new_game()  # fresh network, nothing compromised
-    def_obs = env._obs()
-    done, def_total, att_total = False, 0.0, 0.0
-    while not done:
-        att_obs, att_mask = env.attacker_view()
-        def_action = defender.act(def_obs, env.host_mask())
-        att_action = attacker.act(att_obs, att_mask)
-        # Defender acts first, then the attacker (same order as DefenderEnv.step).
-        def_r, att_r, done, info = env.play(def_action, att_action)
-        defender.record(def_r, done)
-        attacker.record(att_r, done)
-        def_obs = env._obs()
-        def_total += def_r
-        att_total += att_r
-    return def_total, att_total, info["breached"]
+    agents = {"def": defender, "att": attacker}
+    totals = {"def": 0.0, "att": 0.0}
+    waiting = set()   # sides that acted and have not been given their reward yet
+    while True:
+        for side in ("def", "att"):
+            if side in waiting and (env.is_idle(side) or env.done):
+                r, dt = env.collect(side)
+                agents[side].record(r, env.done, dt)
+                totals[side] += r
+                waiting.discard(side)
+        if env.done:
+            break
+        for side in ("def", "att"):
+            if env.is_idle(side):
+                if side == "def":
+                    action = defender.act(env._obs(), env.host_mask())
+                else:
+                    att_obs, att_mask = env.attacker_view()
+                    action = attacker.act(att_obs, att_mask)
+                env.issue(side, action)
+                waiting.add(side)
+        env.advance()
+    return totals["def"], totals["att"], len(env._sensitive_compromised())
 
 
 if __name__ == "__main__":
@@ -188,20 +221,23 @@ if __name__ == "__main__":
     episodes = int(sys.argv[2]) if len(sys.argv) > 2 else 1000
     size = sys.argv[3] if len(sys.argv) > 3 else "small"
     mode = sys.argv[4] if len(sys.argv) > 4 else "separate"
-    assert mode in ("separate", "selfplay"), "mode must be separate or selfplay"
+    assert mode in ("separate", "selfplay", "defender"), "mode must be separate, selfplay or defender"
 
     np.random.seed(SEED)
     torch.manual_seed(SEED)
-    run_dir = new_run_dir(f"{size}_{episodes}ep" + ("_selfplay" if mode == "selfplay" else ""))
+    run_dir = new_run_dir(f"{size}_{episodes}ep" + {"selfplay": "_selfplay", "defender": "_defonly"}.get(mode, ""))
     print(f"Saving this run to {run_dir}/")
 
     path = scenario_path(folder, SCENARIOS[size])
-    if mode == "separate":
+    attacker = None
+    if mode in ("separate", "defender"):
         def_env = DefenderEnv(path, attacker=DEFENDER_OPPONENT())  # resets the attacker each game
-        att_env = AttackerEnv(path, defender=ATTACKER_OPPONENT())  # resets the defender each game
         defender = Agent(LearnedPolicy.for_env(def_env))
-        attacker = Agent(LearnedPolicy.for_env(att_env))
-        opponents = f"defender vs {DEFENDER_OPPONENT.__name__}, attacker vs {ATTACKER_OPPONENT.__name__}"
+        opponents = f"defender vs {DEFENDER_OPPONENT.__name__}"
+        if mode == "separate":
+            att_env = AttackerEnv(path, defender=ATTACKER_OPPONENT())  # resets the defender each game
+            attacker = Agent(LearnedPolicy.for_env(att_env))
+            opponents += f", attacker vs {ATTACKER_OPPONENT.__name__}"
     else:
         # We call env.play() with both agents' actions, so the scripted
         # attacker stub inside DefenderEnv is never used.
@@ -219,12 +255,17 @@ if __name__ == "__main__":
 
     # One row per episode: episode, defender reward, breached in the defender's
     # game, attacker reward, breached in the attacker's game. In selfplay both
-    # agents share one game, so the two breach columns are the same.
+    # agents share one game, so the two breach columns are the same. In
+    # defender mode the attacker columns are nan.
+    nan = float("nan")
     log = []
     for ep in range(1, episodes + 1):
         if mode == "separate":
             def_total, def_breached = play_alone(def_env, defender)
             att_total, att_breached = play_alone(att_env, attacker)
+        elif mode == "defender":
+            def_total, def_breached = play_alone(def_env, defender)
+            att_total, att_breached = nan, nan
         else:
             def_total, att_total, def_breached = play_each_other(env, defender, attacker)
             att_breached = def_breached
@@ -232,27 +273,38 @@ if __name__ == "__main__":
 
         if ep % UPDATE_EVERY == 0:
             defender.update()
-            attacker.update()
+            if attacker:
+                attacker.update()
             recent = np.array(log[-UPDATE_EVERY:])
             print(f"{ep:>9} {recent[:, 1].mean():>16.2f} {recent[:, 2].mean():>9.2f} "
-                  f"{recent[:, 3].mean():>16.2f} {recent[:, 4].mean():>9.2f}")
+                  f"{recent[:, 3].mean():>16.2f} {recent[:, 4].mean():>9.2f}", flush=True)
 
         if ep % SAVE_EVERY == 0:
             defender.policy.save(f"{run_dir}/defender_ep{ep}.pt")
-            attacker.policy.save(f"{run_dir}/attacker_ep{ep}.pt")
+            if attacker:
+                attacker.policy.save(f"{run_dir}/attacker_ep{ep}.pt")
 
     defender.policy.save(f"{run_dir}/defender.pt")
-    attacker.policy.save(f"{run_dir}/attacker.pt")
-    print(f"Saved {run_dir}/defender.pt and {run_dir}/attacker.pt")
+    print(f"Saved {run_dir}/defender.pt")
+    if attacker:
+        attacker.policy.save(f"{run_dir}/attacker.pt")
+        print(f"Saved {run_dir}/attacker.pt")
 
     # What this run used, so runs (e.g. reward A vs B later) can't be mixed up.
     import datetime
-    game_env = def_env if mode == "separate" else env
+    game_env = def_env if mode in ("separate", "defender") else env
     with open(f"{run_dir}/config.txt", "w") as f:
         f.write(f"date: {datetime.datetime.now():%Y-%m-%d %H:%M}\n"
                 f"scenario: {size} ({SCENARIOS[size]})\n"
                 f"episodes: {episodes}\nmode: {mode}\nopponents: {opponents}\n"
                 f"seed: {SEED}\ndefender costs: {game_env.defender_costs}\n"
+                f"max time: {game_env.max_time}\n"
+                f"restore requires alert: {game_env.restore_requires_alert}\n"
+                f"policy head: {'factored' if defender.policy.net.factored else 'joint'}\n"
+                f"false restore cost: {game_env.false_restore_cost}\n"
+                f"informed restore bonus: {game_env.informed_restore_bonus}\n"
+                f"defender durations: {game_env.defender_durations}\n"
+                f"attacker durations: { {c.__name__: d for c, d in game_env.attacker_durations.items()} }\n"
                 f"lr {LR}, gamma {GAMMA}, lam {LAM}, clip {CLIP}, epochs {EPOCHS}, "
                 f"minibatch {MINIBATCH}, entropy {ENTROPY_COEF}, update every {UPDATE_EVERY} eps\n")
 
@@ -267,19 +319,20 @@ if __name__ == "__main__":
     # axis, breaches (dashed) on the right. A defender that is learning: reward
     # rises, breaches fall. An attacker that is learning: both rise.
     log = np.array(log)
-    def_opp = DEFENDER_OPPONENT.__name__ if mode == "separate" else "learned attacker"
+    def_opp = DEFENDER_OPPONENT.__name__ if mode != "selfplay" else "learned attacker"
     att_opp = ATTACKER_OPPONENT.__name__ if mode == "separate" else "learned defender"
-    fig, axes = plt.subplots(1, 2, figsize=(13, 4.5))
+    panels = [("defender", def_opp, 1, 2, "#377eb8"), ("attacker", att_opp, 3, 4, "#e41a1c")]
+    if mode == "defender":
+        panels = panels[:1]
+    fig, axes = plt.subplots(1, len(panels), figsize=(6.5 * len(panels), 4.5), squeeze=False)
     # ColorBrewer Set1
-    for ax, name, opp, r_col, b_col, color in [
-            (axes[0], "defender", def_opp, 1, 2, "#377eb8"),
-            (axes[1], "attacker", att_opp, 3, 4, "#e41a1c")]:
-        ax.plot(moving_average(log[:, r_col]), color=color, label="reward")
+    for ax, (name, opp, r_col, b_col, color) in zip(axes[0], panels):
+        ax.plot(*moving_average(log[:, r_col]), color=color, label="reward")
         ax.set_title(f"{name} vs {opp} (20-episode average)")
         ax.set_xlabel("episode")
         ax.set_ylabel("reward")
         ax_b = ax.twinx()
-        ax_b.plot(moving_average(log[:, b_col]), color="#999999", linestyle="--", label="breached")
+        ax_b.plot(*moving_average(log[:, b_col]), color="#999999", linestyle="--", label="breached")
         ax_b.set_ylabel("sensitive hosts breached at end")
         ax.legend(loc="upper left")
         ax_b.legend(loc="upper right")

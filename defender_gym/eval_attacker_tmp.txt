@@ -1,0 +1,15 @@
+trained attacker: runs/12_01_large_1000ep_defonly/attacker.pt
+=== small (train-gen) vs none defender, 100 episodes x 100 time units
+attacker     reward (mean +- std)   breached  success %  padded picks
+random              0.92 +- 3.28        0.25         19             0
+greedy             27.17 +- 17.83       2.63         83             0
+untrained           1.33 +- 4.94        0.26         18             0
+
+=== medium (test-gen) vs none defender, 100 episodes x 100 time units
+attacker     reward (mean +- std)   breached  success %  padded picks
+random              0.00 +- 1.28        0.04          4             0
+greedy             16.93 +- 14.13       1.58         79             0
+untrained           0.02 +- 1.43        0.06          5             0
+
+Saved chart to charts/attacker_vs_none_12_01.png
+Saved chart to charts/attacker_vs_none_small_12_01.png

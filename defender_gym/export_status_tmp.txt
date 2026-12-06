@@ -1,0 +1,3 @@
+RUN runs/12_01_large_1000ep_defonly
+REL ..\..\..\..\..\..\..\..\Desktop\GameDev\GameMaker Repo\Adversary-Learning\NASimEmu-master\scenarios
+chain finished exit 0

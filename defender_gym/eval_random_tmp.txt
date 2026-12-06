@@ -1,0 +1,17 @@
+trained defender: runs/12_01_large_1000ep_defonly/defender.pt
+=== small (train-gen) vs random attacker, 100 episodes x 100 time units
+defender    reward (mean +- std)  vs none  breached  win %   cost  restores  false restores  padded
+none              -1.95 +- 5.60      0.00      0.28     77   0.00       0.0             0.0       0
+sweep             -1.14 +- 0.54      0.81      0.03     97   1.00       0.1             0.0       0
+untrained         -0.47 +- 1.45      1.48      0.07     96   0.57       0.8             0.0       0
+trained           -0.45 +- 0.37      1.50      0.00    100   0.89       0.9             0.0       0
+
+=== medium (test-gen) vs random attacker, 200 episodes x 100 time units
+defender    reward (mean +- std)  vs none  breached  win %   cost  restores  false restores  padded
+none              -0.61 +- 2.44      0.00      0.12     90   0.00       0.0             0.0       0
+sweep             -1.19 +- 0.59     -0.58      0.01     98   1.01       0.2             0.0       0
+untrained         -1.00 +- 3.76     -0.38      0.08     94   0.46       0.5             0.0       0
+trained           -0.60 +- 0.74      0.01      0.01     98   0.90       0.8             0.0       0
+
+Saved chart to charts/defender_vs_random_12_01.png
+Saved chart to charts/defender_vs_random_small_12_01.png

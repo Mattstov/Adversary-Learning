@@ -54,7 +54,7 @@ def run_episodes(env, policy, episodes):
       totals   - total attacker reward per episode
       breached - sensitive hosts compromised at the end of each episode
       padded   - how many times the policy picked a padded host row, per episode
-      curve    - mean exposure at each step, averaged over all episodes
+      curve    - mean exposure at each time unit, averaged over all episodes
     """
     totals, breached, padded, curves = [], [], [], []
     for _ in range(episodes):
@@ -64,7 +64,7 @@ def run_episodes(env, policy, episodes):
         # which actions exist, and it clears its "already tried" memory.
         policy.reset({"action_list": env.sim.action_list})
 
-        done, total, bad_picks, curve = False, 0.0, 0, []
+        done, total, bad_picks = False, 0.0, 0
         while not done:
             mask = env.host_mask()  # True for real hosts, False for padding
             action = policy.act(obs, mask)
@@ -75,8 +75,9 @@ def run_episodes(env, policy, episodes):
                 bad_picks += 1
             obs, r, done, info = env.step(action)
             total += r
-            curve.append(info["exposure"])  # 0 = nothing taken, 1 = all sensitive hosts rooted
 
+        # Exposure at t = 1, 2, ... (0 = nothing taken, 1 = all sensitive hosts rooted)
+        curve = env.curve("exposure")
         totals.append(total)
         breached.append(info["breached"])
         padded.append(bad_picks)
@@ -92,7 +93,8 @@ def make_attackers(env):
         # Untrained network, sized from the env's observation/action shapes.
         attackers["untrained"] = LearnedPolicy.for_env(env)
         # Trained network from trainer.py, if it has been run.
-        if RUN_DIR is not None:
+        # (defender-only training runs have no attacker.pt)
+        if RUN_DIR is not None and os.path.exists(f"{RUN_DIR}/attacker.pt"):
             attackers["trained"] = LearnedPolicy.from_file(f"{RUN_DIR}/attacker.pt")
     return attackers
 
@@ -118,7 +120,7 @@ if __name__ == "__main__":
         env = AttackerEnv(scenario_path(folder, name), defender=DEFENDERS[defender_name]())
 
         print(f"=== {size} ({name}) vs {defender_name} defender, "
-              f"{episodes} episodes x {env.game.max_steps} steps")
+              f"{episodes} episodes x {env.game.max_time:g} time units")
         # success = % of episodes where the attacker compromised at least one
         # sensitive host. Against NoDefense this is 100 - the defender win rate
         # from the proposal's metrics.
@@ -146,8 +148,8 @@ if __name__ == "__main__":
 
         for label, (_, _, _, curve) in by_attacker.items():
             ax1.plot(curve, label=label, color=colors[label])
-        ax1.set_title(f"{size}: exposure per step (mean)")
-        ax1.set_xlabel("step")
+        ax1.set_title(f"{size}: exposure over time (mean)")
+        ax1.set_xlabel("time")
         ax1.set_ylabel("exposure (0 to 1)")
         ax1.set_ylim(0, 1)
         ax1.legend()
@@ -177,8 +179,8 @@ if __name__ == "__main__":
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10, 4.5))
     for label, (_, _, _, curve) in by_attacker.items():
         ax1.plot(curve, label=label, color=colors[label])
-    ax1.set_title(f"small: exposure per step (mean, {episodes} episodes)")
-    ax1.set_xlabel("step")
+    ax1.set_title(f"small: exposure over time (mean, {episodes} episodes)")
+    ax1.set_xlabel("time")
     ax1.set_ylabel("exposure (0 to 1)")
     ax1.set_ylim(0, 1)
     ax1.legend()
