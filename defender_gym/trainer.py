@@ -22,6 +22,22 @@ small = 8 hosts, medium = 16, mixed = a random one of 4/6/8/12 hosts per game,
 large = a random one of 12/16/24 (for size invariance; test with run_sizes.py).
 defender = train only the defender (vs DEFENDER_OPPONENT), no attacker: half the time.
 
+Optional switches (defender and separate modes), anywhere on the command line:
+    --no-alert-rule   the defender may Restore any host, alerted or not
+    --bonus=<x>       informed restore bonus (default INFORMED_RESTORE_BONUS in env.py)
+    --cost-scale=<x>  multiply the Monitor cost, Restore cost and false restore
+                      penalty by x (0 = raw breach reward, 1 = the env.py values)
+    --wrong-only=<x>  only wrong actions cost anything: Monitor and Restore are
+                      free, and a Restore on a clean host costs x
+    --ramp=<a>:<b>    (defender mode) no false restore penalty up to episode a,
+                      then it rises evenly to its full value at episode b
+    --seed=<n>        random seed (default SEED); added to the run folder's name
+    --imitate=<games> warm-up (defender mode only): first copy SweepDefender over
+                      this many games, then train with PPO as usual, using the
+                      gentler FINETUNE_LR and FINETUNE_ENTROPY so the copied
+                      behaviour is not thrown away. The copy is saved as
+                      defender_warmup.pt.
+
 Defaults: 1000 episodes, small, separate. Every run gets its own folder,
 runs/<MM>_<DD>_<size>_<episodes>ep[_selfplay][_2, _3, ...], holding:
     defender.pt, attacker.pt               final policies
@@ -45,7 +61,8 @@ import matplotlib.pyplot as plt
 import numpy as np
 import torch
 
-from env import AttackerEnv, DefenderEnv, chart_path, new_run_dir, scenario_path
+from env import (DEFENDER_COSTS, FALSE_RESTORE_COST, AttackerEnv, DefenderEnv, chart_path,
+                 new_run_dir, scenario_path)
 from policies import GreedyAttacker, NoDefense, RandomAttacker, RandomDefender, SweepDefender
 from policies.learned import LearnedPolicy
 
@@ -58,6 +75,8 @@ SCENARIOS = {
     # Larger base: 12, 16 or 24 hosts per game. Smaller sizes (4-8) and 32 are
     # never trained on: does a larger base generalise down, and up?
     "large": "gen-12:gen-16:gen-24",
+    # For the cost experiment: 4, 6, 8 (small) and 12 (medium) are all held out.
+    "xl": "gen-16:gen-24:gen-32",
 }
 # Fixed scripted opponents for "separate" mode. Swap in RandomAttacker,
 # RandomDefender or SweepDefender (all imported above) to train against another.
@@ -78,6 +97,12 @@ MINIBATCH = 256     # steps per gradient step
 VALUE_COEF = 0.5    # weight of the critic's loss
 ENTROPY_COEF = 0.01 # bonus for keeping some randomness, so it keeps exploring
 MAX_GRAD = 0.5      # gradient clipping
+
+# Warm-up by imitation (--imitate)
+IMITATE_LR = 1e-3        # learning rate while copying the teacher
+IMITATE_EPOCHS = 15      # passes over the teacher's steps
+FINETUNE_LR = 1e-4       # PPO learning rate after the warm-up
+FINETUNE_ENTROPY = 0.002 # PPO entropy bonus after the warm-up
 
 
 class Agent:
@@ -183,6 +208,46 @@ def play_alone(env, agent):
     return total, info["breached"]
 
 
+def imitate(env, policy, teacher, games):
+    """Warm-up before PPO: `teacher` plays `games` games, and the network learns
+    to pick the same actions. The critic learns the teacher's discounted returns
+    at the same time, so PPO does not start with a critic that knows nothing."""
+    obs_l, mask_l, act_l, ret_l = [], [], [], []
+    for _ in range(games):
+        obs, done, steps = env.reset(), False, []
+        teacher.reset()
+        while not done:
+            mask = env.host_mask()
+            action = teacher.act(obs, mask)
+            obs_l.append(np.array(obs, dtype=np.float32))
+            mask_l.append(np.array(mask, dtype=bool))
+            act_l.append(np.array(action, dtype=np.int64))
+            obs, r, done, info = env.step(action)
+            steps.append((r, info["dt"]))
+        returns, g = [], 0.0
+        for r, dt in reversed(steps):
+            g = r + GAMMA ** dt * g
+            returns.append(g)
+        ret_l.extend(reversed(returns))
+
+    obs = torch.as_tensor(np.array(obs_l))
+    mask = torch.as_tensor(np.array(mask_l))
+    actions = torch.as_tensor(np.array(act_l))
+    returns = torch.as_tensor(ret_l, dtype=torch.float32)
+    opt = torch.optim.Adam(policy.net.parameters(), lr=IMITATE_LR)
+    for epoch in range(1, IMITATE_EPOCHS + 1):
+        total = 0.0
+        for idx in torch.randperm(len(actions)).split(MINIBATCH):
+            logp, _, value = policy.evaluate(obs[idx], mask[idx], actions[idx])
+            loss = -logp.mean() + VALUE_COEF * ((value - returns[idx]) ** 2).mean()
+            opt.zero_grad()
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(policy.net.parameters(), MAX_GRAD)
+            opt.step()
+            total += -logp.mean().item() * len(idx)
+        print(f"  warm-up epoch {epoch:>2}: imitation loss {total / len(actions):.3f}", flush=True)
+
+
 def play_each_other(env, defender, attacker):
     """One game between the two learned agents on the shared clock. Each agent
     decides only when its previous action has finished, so their decisions
@@ -217,21 +282,60 @@ def play_each_other(env, defender, attacker):
 
 
 if __name__ == "__main__":
+    reward_args = {}   # DefenderEnv settings changed from the command line
+    imitate_games = 0
+    cost_scale = None
+    wrong_only = None
+    ramp = None
+    seed_given = False
+    flags = [a for a in sys.argv[1:] if a.startswith("--")]
+    sys.argv = [a for a in sys.argv if not a.startswith("--")]
+    for flag in flags:
+        if flag == "--no-alert-rule":
+            reward_args["restore_requires_alert"] = False
+        elif flag.startswith("--bonus="):
+            reward_args["informed_restore_bonus"] = float(flag.split("=", 1)[1])
+        elif flag.startswith("--cost-scale="):
+            cost_scale = float(flag.split("=", 1)[1])
+            reward_args["defender_costs"] = {k: v * cost_scale for k, v in DEFENDER_COSTS.items()}
+            reward_args["false_restore_cost"] = FALSE_RESTORE_COST * cost_scale
+        elif flag.startswith("--wrong-only="):
+            wrong_only = float(flag.split("=", 1)[1])
+            reward_args["defender_costs"] = {k: 0.0 for k in DEFENDER_COSTS}
+            reward_args["false_restore_cost"] = wrong_only
+        elif flag.startswith("--ramp="):
+            ramp = tuple(int(x) for x in flag.split("=", 1)[1].split(":"))
+        elif flag.startswith("--seed="):
+            SEED, seed_given = int(flag.split("=", 1)[1]), True
+        elif flag.startswith("--imitate="):
+            imitate_games = int(flag.split("=", 1)[1])
+        else:
+            sys.exit(f"unknown switch: {flag}")
     folder = sys.argv[1] if len(sys.argv) > 1 else "scenarios"
     episodes = int(sys.argv[2]) if len(sys.argv) > 2 else 1000
     size = sys.argv[3] if len(sys.argv) > 3 else "small"
     mode = sys.argv[4] if len(sys.argv) > 4 else "separate"
     assert mode in ("separate", "selfplay", "defender"), "mode must be separate, selfplay or defender"
+    assert mode != "selfplay" or not reward_args, "switches are not supported in selfplay"
+    assert not imitate_games or mode == "defender", "--imitate needs defender mode"
+    assert ramp is None or (mode == "defender" and ramp[0] < ramp[1]), "--ramp needs defender mode and a < b"
+    if imitate_games:
+        LR, ENTROPY_COEF = FINETUNE_LR, FINETUNE_ENTROPY
 
     np.random.seed(SEED)
     torch.manual_seed(SEED)
-    run_dir = new_run_dir(f"{size}_{episodes}ep" + {"selfplay": "_selfplay", "defender": "_defonly"}.get(mode, ""))
+    run_dir = new_run_dir(f"{size}_{episodes}ep" + {"selfplay": "_selfplay", "defender": "_defonly"}.get(mode, "")
+                          + ("_imitate" if imitate_games else "")
+                          + ("" if cost_scale is None else f"_cost{cost_scale:g}")
+                          + ("" if wrong_only is None else f"_wrong{wrong_only:g}")
+                          + ("" if ramp is None else "_ramp")
+                          + (f"_seed{SEED}" if seed_given else ""))
     print(f"Saving this run to {run_dir}/")
 
     path = scenario_path(folder, SCENARIOS[size])
     attacker = None
     if mode in ("separate", "defender"):
-        def_env = DefenderEnv(path, attacker=DEFENDER_OPPONENT())  # resets the attacker each game
+        def_env = DefenderEnv(path, attacker=DEFENDER_OPPONENT(), **reward_args)  # resets the attacker each game
         defender = Agent(LearnedPolicy.for_env(def_env))
         opponents = f"defender vs {DEFENDER_OPPONENT.__name__}"
         if mode == "separate":
@@ -253,13 +357,21 @@ if __name__ == "__main__":
     print(f"{'episodes':>9} {'defender reward':>16} {'breached':>9} "
           f"{'attacker reward':>16} {'breached':>9}")
 
+    if imitate_games:
+        print(f"Warm-up: copying SweepDefender over {imitate_games} games")
+        imitate(def_env, defender.policy, SweepDefender(), imitate_games)
+        defender.policy.save(f"{run_dir}/defender_warmup.pt")
+
     # One row per episode: episode, defender reward, breached in the defender's
     # game, attacker reward, breached in the attacker's game. In selfplay both
     # agents share one game, so the two breach columns are the same. In
     # defender mode the attacker columns are nan.
     nan = float("nan")
     log = []
+    full_penalty = def_env.false_restore_cost if ramp else None
     for ep in range(1, episodes + 1):
+        if ramp:
+            def_env.false_restore_cost = full_penalty * min(1.0, max(0.0, (ep - ramp[0]) / (ramp[1] - ramp[0])))
         if mode == "separate":
             def_total, def_breached = play_alone(def_env, defender)
             att_total, att_breached = play_alone(att_env, attacker)
@@ -303,6 +415,8 @@ if __name__ == "__main__":
                 f"policy head: {'factored' if defender.policy.net.factored else 'joint'}\n"
                 f"false restore cost: {game_env.false_restore_cost}\n"
                 f"informed restore bonus: {game_env.informed_restore_bonus}\n"
+                f"imitation warm-up games (SweepDefender): {imitate_games}\n"
+                f"false restore penalty ramp (episodes): {ramp}\n"
                 f"defender durations: {game_env.defender_durations}\n"
                 f"attacker durations: { {c.__name__: d for c, d in game_env.attacker_durations.items()} }\n"
                 f"lr {LR}, gamma {GAMMA}, lam {LAM}, clip {CLIP}, epochs {EPOCHS}, "
