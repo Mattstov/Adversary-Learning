@@ -30,7 +30,7 @@ from run_defender import run_episodes
 
 UNSEEN, TRAINED = (4, 6, 8, 12), (16, 24, 32)
 SIZES = UNSEEN + TRAINED
-SEEDS = (1, 2, 3)
+SEEDS = (1, 2, 3, 4, 5)
 # label -> the part of the run folder's name that identifies the approach
 ARMS = {"raw breach": "cost0", "cost eased in": "wrong0.3_ramp", "strict cost": "wrong0.3"}
 STYLE = {"none": dict(color="#ca0020", linestyle=":"), "sweep": dict(color="#f4a582", linestyle="--"),

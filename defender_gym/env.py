@@ -63,7 +63,9 @@ SIZES = (4, 6, 8, 12, 16, 24, 32)
 for _n in SIZES:
     AVAIL_GEN_BENCHMARKS[f"gen-{_n}"] = {**_GEN_BASE, "name": f"gen-{_n}", "num_hosts": _n}
 
-
+for _n in (48, 64):
+    AVAIL_GEN_BENCHMARKS[f"gen-{_n}"] = {**_GEN_BASE, "name": f"gen-{_n}", "num_hosts": _n, "address_space_bounds": (20, 6)}
+    
 def chart_path(name, folder="charts"):
     """Where to save a chart: charts/<name>_<MM>_<DD>.png, e.g.
     charts/attacker_vs_none_11_10.png. A second run on the same day gets
