@@ -22,7 +22,7 @@ def trace_episode(env, policy):
     sensitive = [env.hosts[i] for i in np.flatnonzero(obs[:, 1])]
     print(f"Network: {len(env.hosts)} hosts {env.hosts}")
     print(f"Sensitive hosts: {sensitive}\n")
-    print(f"{'step':>4}  {'defender':<18} {'attacker':<40} {'reward':>6}  compromised")
+    print(f"{'time':>4}  {'defender':<18} {'last attack landed':<40} {'reward':>6}  compromised")
     done, t, quiet = False, 0, 0
     while not done:
         action = policy.act(obs, env.host_mask())
@@ -42,7 +42,7 @@ def trace_episode(env, policy):
             else:
                 attack = "NoOp"
             note = "  <- ALERT" if alert else ""
-            print(f"{t:>4}  {KIND_NAMES[kind] + ' ' + str(target):<18} "
+            print(f"{env.t:>4.0f}  {KIND_NAMES[kind] + ' ' + str(target):<18} "
                   f"{attack:<40} {r + 0.0:>6.2f}  {info['breached']}{note}")
         else:
             quiet += 1
@@ -53,13 +53,12 @@ def trace_episode(env, policy):
 def evaluate(env, policy, episodes):
     curves, totals = [], []
     for _ in range(episodes):
-        obs, done, curve, total = env.reset(), False, [], 0.0
+        obs, done, total = env.reset(), False, 0.0
         policy.reset()
         while not done:
             obs, r, done, info = env.step(policy.act(obs, env.host_mask()))
-            curve.append(info["breached"])
             total += r
-        curves.append(curve)
+        curves.append(env.curve("breached"))
         totals.append(total)
     curves = np.array(curves)
     return curves.mean(axis=0), np.array(totals), curves.sum(axis=1)
@@ -77,7 +76,7 @@ if __name__ == "__main__":
     trace_episode(env, SweepDefender())
 
     print("\n" + "=" * 84)
-    print(f"PART 2: {episodes} episodes x {env.max_steps} steps per defender")
+    print(f"PART 2: {episodes} episodes x {env.max_time:g} time units per defender")
     print("=" * 84)
     policies = {"No defense": NoDefense(), "Random defender": RandomDefender(),
                 "Sweep defender": SweepDefender()}
@@ -92,8 +91,8 @@ if __name__ == "__main__":
     fig, (ax1, ax2, ax3) = plt.subplots(1, 3, figsize=(16, 4.5))
     for (label, curve), c in zip(curves.items(), colors):
         ax1.plot(curve, label=label, color=c)
-    ax1.set_title("Sensitive hosts compromised (mean per step)")
-    ax1.set_xlabel("step")
+    ax1.set_title("Sensitive hosts compromised (mean over time)")
+    ax1.set_xlabel("time")
     ax1.set_ylabel("sensitive hosts compromised")
     ax1.legend()
 
@@ -103,7 +102,7 @@ if __name__ == "__main__":
         ax.set_title(title)
         ax.set_ylabel(ylabel)
 
-    bars(ax2, exposure, "Time compromised (lower is better)", "sensitive-host-steps compromised")
+    bars(ax2, exposure, "Time compromised (lower is better)", "sensitive-host time units compromised")
     bars(ax3, rewards, "Current env reward (higher is better)", "total reward")
     fig.suptitle(f"Defender gym on {scenario_name}: baseline defenders vs random attacker, "
                  f"{episodes} episodes")

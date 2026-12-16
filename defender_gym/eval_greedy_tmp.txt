@@ -1,0 +1,17 @@
+trained defender: runs/12_01_large_1000ep_defonly/defender.pt
+=== small (train-gen) vs greedy attacker, 100 episodes x 100 time units
+defender    reward (mean +- std)  vs none  breached  win %   cost  restores  false restores  padded
+none             -30.04 +- 18.56     0.00      2.67     15   0.00       0.0             0.0       0
+sweep             -4.56 +- 2.25     25.48      0.17     83   1.10       2.3             0.0       0
+untrained        -14.73 +- 14.09    15.31      1.18     42   0.68       2.0             0.0       0
+trained           -3.62 +- 4.44     26.42      0.12     91   0.96       2.2             0.0       0
+
+=== medium (test-gen) vs greedy attacker, 200 episodes x 100 time units
+defender    reward (mean +- std)  vs none  breached  win %   cost  restores  false restores  padded
+none             -18.51 +- 16.02     0.00      1.73     21   0.00       0.0             0.0       0
+sweep             -3.40 +- 1.99     15.11      0.14     86   1.07       1.7             0.0       0
+untrained        -13.92 +- 12.68     4.60      1.10     43   0.68       1.6             0.0       0
+trained           -3.40 +- 3.96     15.11      0.20     83   0.96       2.3             0.0       0
+
+Saved chart to charts/defender_vs_greedy_12_01_4.png
+Saved chart to charts/defender_vs_greedy_small_12_01_4.png

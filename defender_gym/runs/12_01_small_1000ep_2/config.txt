@@ -1,0 +1,12 @@
+date: 2026-12-01 20:45
+scenario: small (train-gen)
+episodes: 1000
+mode: separate
+opponents: defender vs GreedyAttacker, attacker vs NoDefense
+seed: 0
+defender costs: {0: 0.0, 1: 0.01, 2: 0.1}
+max time: 100.0
+false restore cost: 1.0
+defender durations: {0: 1.0, 1: 1.0, 2: 6.0}
+attacker durations: {'ServiceScan': 2.0, 'OSScan': 2.0, 'ProcessScan': 3.0, 'SubnetScan': 4.0, 'Exploit': 5.0, 'PrivilegeEscalation': 8.0}
+lr 0.0003, gamma 0.99, lam 0.95, clip 0.2, epochs 4, minibatch 256, entropy 0.01, update every 10 eps

@@ -1,0 +1,35 @@
+size 4 done
+size 6 done
+size 8 done
+size 12 done
+size 16 done
+size 24 done
+size 32 done
+
+vs random attacker, 200 episodes per size
+
+normalized score (0 = none, 1 = sweep)
+hosts           4      6      8     12     16     24     32
+none         0.00   0.00   0.00  -0.00  -0.00  -0.00  -0.00
+sweep        1.00   1.00   1.00   1.00   1.00   1.00   1.00
+untrained   11.94   3.10   1.38  -0.22   0.30   0.21   0.43
+large1k     13.02   2.88   2.86  -0.26   0.12   0.54   0.66
+large3k     13.49   3.05   3.08  -0.45   0.08   0.11   0.55
+
+win % (no sensitive host breached)
+hosts           4      6      8     12     16     24     32
+none           85     74     80     88     91     92     94
+sweep          96     96     98     98     98     98     98
+untrained      99     97     89     94     96     95     94
+large1k       100    100     98     98    100     96     97
+large3k       100     99     99     98     98     99     98
+
+false restores per episode
+hosts           4      6      8     12     16     24     32
+none          0.0    0.0    0.0    0.0    0.0    0.0    0.0
+sweep         0.0    0.0    0.0    0.0    0.0    0.0    0.0
+untrained     0.0    0.0    0.0    0.0    0.0    0.0    0.0
+large1k       0.0    0.0    0.0    0.0    0.0    0.0    0.0
+large3k       0.0    0.0    0.0    0.0    0.0    0.0    0.0
+
+Saved chart to charts/sizes_random_12_01_2.png

@@ -1,0 +1,17 @@
+date: 2026-12-08 22:39
+scenario: xl (gen-16:gen-24:gen-32)
+episodes: 5000
+mode: defender
+opponents: defender vs GreedyAttacker
+seed: 2
+defender costs: {0: 0.0, 1: 0.0, 2: 0.0}
+max time: 100.0
+restore requires alert: False
+policy head: factored
+false restore cost: 0.3
+informed restore bonus: 0.0
+imitation warm-up games (SweepDefender): 0
+false restore penalty ramp (episodes): None
+defender durations: {0: 1.0, 1: 1.0, 2: 6.0}
+attacker durations: {'ServiceScan': 2.0, 'OSScan': 2.0, 'ProcessScan': 3.0, 'SubnetScan': 4.0, 'Exploit': 5.0, 'PrivilegeEscalation': 8.0}
+lr 0.0003, gamma 0.99, lam 0.95, clip 0.2, epochs 4, minibatch 256, entropy 0.01, update every 10 eps

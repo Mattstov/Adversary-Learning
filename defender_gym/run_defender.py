@@ -2,10 +2,10 @@
 
 Plays each defender policy for N episodes against a fixed attacker, on the
 small and the medium scenario, prints the average results, and saves a
-chart to defender_vs_<attacker>.png.
+chart to charts/defender_vs_<attacker>_<MM>_<DD>.png.
 
 Usage (from inside defender_gym/, with the venv active):
-    python run_defender.py ../NASimEmu-master/scenarios [episodes] [greedy|random]
+    python run_defender.py ../NASimEmu-master/scenarios [episodes] [greedy|random] [runs/<run folder>]
 
 [episodes] sets the small scenario (default 100). Medium always runs
 MEDIUM_EPISODES (200); change it below if needed.
@@ -21,9 +21,10 @@ What a healthy result looks like:
 (the defender win rate from the proposal). "vs none" is the defender's mean
 reward minus NoDefense's on the same size, so positive = better than doing
 nothing. "false restores" counts Restore on hosts that were not compromised,
-which is the proposal's false positive measure. Note the env's per-action
-cost (Monitor 0.01, Restore 0.1) is flat: it charges every Restore the same,
-so it does NOT penalize false positives specifically.
+which is the proposal's false positive measure. Each one costs the defender
+a mild FALSE_RESTORE_COST (env.py), and a Restore on a host it had already seen
+alert earns INFORMED_RESTORE_BONUS, on top of the flat per-action cost
+(Monitor 0.01, Restore 0.1).
 """
 import os
 import sys
@@ -33,7 +34,7 @@ matplotlib.use("Agg")  # save to a file, no window needed
 import matplotlib.pyplot as plt
 import numpy as np
 
-from env import DefenderEnv, RESTORE
+from env import latest_run, DefenderEnv, RESTORE, chart_path, scenario_path
 from policies import GreedyAttacker, NoDefense, RandomAttacker, SweepDefender
 
 # The learned policy needs torch. If torch isn't installed, skip it
@@ -43,11 +44,12 @@ try:
 except ImportError:
     LearnedPolicy = None
 
-# Use the two_subnets scenarios: the one_subnet ones have no sensitive hosts,
-# so exposure (and the defender's loss) would always be 0.
+# Generated topologies (presets defined in env.py): small = training distribution,
+# medium = held-out test distribution. To go back to the fixed files, put
+# "sm_entry_dmz_two_subnets" / "md_entry_dmz_two_subnets" here.
 SCENARIOS = {
-    "small": "sm_entry_dmz_two_subnets",
-    "medium": "md_entry_dmz_two_subnets",
+    "small": "train-gen",   # generated each reset, ~8 hosts (see env.py)
+    "medium": "test-gen",   # held out: generated, ~16 hosts, deeper subnet tree
 }
 ATTACKERS = {"greedy": GreedyAttacker, "random": RandomAttacker}
 # Medium has its own episode count, separate from the [episodes] argument.
@@ -64,7 +66,7 @@ def run_episodes(env, policy, episodes):
       restores - Restore actions per episode
       false_r  - Restores on hosts that were NOT compromised, per episode
       padded   - how many times the policy picked a padded host row, per episode
-      curve    - mean exposure at each step, averaged over all episodes
+      curve    - mean exposure at each time unit, averaged over all episodes
     """
     totals, breached, cost, restores, false_r, padded, curves = [], [], [], [], [], [], []
     for _ in range(episodes):
@@ -74,7 +76,7 @@ def run_episodes(env, policy, episodes):
         obs = env.reset()
         policy.reset()
 
-        done, total, paid, n_rest, n_false, bad_picks, curve = False, 0.0, 0.0, 0, 0, 0, []
+        done, total, paid, n_rest, n_false, bad_picks = False, 0.0, 0.0, 0, 0, 0
         while not done:
             mask = env.host_mask()  # True for real hosts, False for padding
             action = policy.act(obs, mask)
@@ -83,7 +85,9 @@ def run_episodes(env, policy, episodes):
                 # Padding row: the env ignores the action, but a working
                 # policy should never choose it.
                 bad_picks += 1
-            elif kind == RESTORE:
+            elif kind == RESTORE and (env.alert[row] > 0 or not env.restore_requires_alert):
+                # (a Restore on a host that never alerted is a no-op under the
+                # game rule, so it is not counted)
                 n_rest += 1
                 # Check BEFORE stepping, since Restore clears the flag.
                 if not env._host(env.hosts[row]).compromised:
@@ -91,8 +95,9 @@ def run_episodes(env, policy, episodes):
             paid += env.defender_costs[kind]
             obs, r, done, info = env.step(action)
             total += r
-            curve.append(info["exposure"])  # 0 = nothing taken, 1 = all sensitive hosts rooted
 
+        # Exposure at t = 1, 2, ... (0 = nothing taken, 1 = all sensitive hosts rooted)
+        curve = env.curve("exposure")
         totals.append(total)
         breached.append(info["breached"])
         cost.append(paid)
@@ -113,14 +118,18 @@ def make_defenders(env):
         # (4 features per host, 3 action kinds).
         defenders["untrained"] = LearnedPolicy.for_env(env)
         # Trained network from trainer.py, if it has been run.
-        if os.path.exists("checkpoints/defender.pt"):
-            defenders["trained"] = LearnedPolicy.from_file("checkpoints/defender.pt")
+        if RUN_DIR is not None:
+            defenders["trained"] = LearnedPolicy.from_file(f"{RUN_DIR}/defender.pt")
     return defenders
 
 
 if __name__ == "__main__":
     folder = sys.argv[1] if len(sys.argv) > 1 else "scenarios"
     episodes = int(sys.argv[2]) if len(sys.argv) > 2 else 100
+    # Optional 4th argument: which training run to test as "trained"
+    # (a folder in runs/). Default: the newest run.
+    RUN_DIR = sys.argv[4] if len(sys.argv) > 4 else latest_run()
+    print("trained defender:", f"{RUN_DIR}/defender.pt" if RUN_DIR else "none (no runs/ yet)")
     attacker_name = sys.argv[3] if len(sys.argv) > 3 else "greedy"
 
     if LearnedPolicy is None:
@@ -132,10 +141,10 @@ if __name__ == "__main__":
     for size, name in SCENARIOS.items():
         # The attacker is fixed for the whole run, like NoDefense was fixed
         # in run_attacker.py. Greedy is the strongest scripted attacker.
-        env = DefenderEnv(f"{folder}/{name}.v2.yaml", attacker=ATTACKERS[attacker_name]())
+        env = DefenderEnv(scenario_path(folder, name), attacker=ATTACKERS[attacker_name]())
 
         print(f"=== {size} ({name}) vs {attacker_name} attacker, "
-              f"{n_episodes[size]} episodes x {env.max_steps} steps")
+              f"{n_episodes[size]} episodes x {env.max_time:g} time units")
         print(f"{'defender':<9} {'reward (mean +- std)':>22} {'vs none':>8} {'breached':>9} "
               f"{'win %':>6} {'cost':>6} {'restores':>9} {'false restores':>15} {'padded':>7}")
         results[size] = {}
@@ -165,8 +174,8 @@ if __name__ == "__main__":
 
         for label, res in by_def.items():
             ax1.plot(res["curve"], label=label, color=colors[label])
-        ax1.set_title(f"{size}: exposure per step (mean, {n_episodes[size]} episodes)")
-        ax1.set_xlabel("step")
+        ax1.set_title(f"{size}: exposure over time (mean, {n_episodes[size]} episodes)")
+        ax1.set_xlabel("time")
         ax1.set_ylabel("exposure (0 to 1)")
         ax1.set_ylim(0, 1)
         ax1.legend()
@@ -185,7 +194,7 @@ if __name__ == "__main__":
     fig.suptitle(f"Defender policies vs {attacker_name} attacker "
                  f"({n_episodes['small']} small / {n_episodes['medium']} medium episodes)")
     fig.tight_layout()
-    out = f"defender_vs_{attacker_name}.png"
+    out = chart_path(f"defender_vs_{attacker_name}")
     fig.savefig(out, dpi=150)
     print(f"Saved chart to {out}")
 
@@ -195,8 +204,8 @@ if __name__ == "__main__":
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10, 4.5))
     for label, res in by_def.items():
         ax1.plot(res["curve"], label=label, color=colors[label])
-    ax1.set_title(f"small: exposure per step (mean, {n_episodes['small']} episodes)")
-    ax1.set_xlabel("step")
+    ax1.set_title(f"small: exposure over time (mean, {n_episodes['small']} episodes)")
+    ax1.set_xlabel("time")
     ax1.set_ylabel("exposure (0 to 1)")
     ax1.set_ylim(0, 1)
     ax1.legend()
@@ -208,6 +217,6 @@ if __name__ == "__main__":
     fig.suptitle(f"Defender policies vs {attacker_name} attacker, small network "
                  f"({n_episodes['small']} episodes)")
     fig.tight_layout()
-    out = f"defender_vs_{attacker_name}_small.png"
+    out = chart_path(f"defender_vs_{attacker_name}_small")
     fig.savefig(out, dpi=150)
     print(f"Saved chart to {out}")
